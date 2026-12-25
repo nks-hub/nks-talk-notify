@@ -11,6 +11,7 @@ import base64
 import json
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Optional
 
@@ -19,7 +20,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from .provider_errors import ProviderResponseError
+from .provider_errors import ProviderResponseError, post_with_retry
 
 PROD_HOST = "https://api.push.apple.com"
 SANDBOX_HOST = "https://api.sandbox.push.apple.com"
@@ -29,6 +30,10 @@ PRODUCTION_ENVIRONMENT = "production"
 # Apple invalidates provider tokens older than 1h and rate-limits how often
 # a new one may be minted; refresh comfortably inside that window.
 _TOKEN_LIFETIME_S = 45 * 60
+
+# Without apns-expiration Apple stores a push for an offline phone and would
+# ring it for a call that ended long ago.
+_CALL_EXPIRATION_S = 30
 
 
 def _b64url(data: bytes) -> str:
@@ -132,12 +137,15 @@ class ApnsClient:
             "apns-topic": topic,
             "apns-push-type": push_type,
             "apns-priority": str(priority),
+            "apns-id": str(uuid.uuid4()),
         }
+        if push_type == "voip":
+            headers["apns-expiration"] = str(int(time.time()) + _CALL_EXPIRATION_S)
         if collapse_id:
             headers["apns-collapse-id"] = collapse_id[:64]
 
-        response = self._clients[selected_environment].post(
-            f"/3/device/{device_token}", headers=headers, json=payload
+        response = post_with_retry(
+            self._clients[selected_environment], f"/3/device/{device_token}", headers=headers, json=payload
         )
         apns_id = response.headers.get("apns-id")
         reason = None
@@ -185,5 +193,6 @@ def build_payload(*, push_type: str, encrypted_subject_b64: str) -> dict:
 def push_type_and_priority(nc_type: str, nc_priority: str) -> tuple[str, int]:
     """Map Nextcloud's `type`/`priority` (Push::getNotifTopicAndUrgency) to APNs."""
     push_type = {"voip": "voip", "background": "background"}.get(nc_type, "alert")
-    priority = 10 if nc_priority == "high" else 5
+    # Apple rejects a background push sent with priority 10.
+    priority = 10 if nc_priority == "high" and push_type != "background" else 5
     return push_type, priority

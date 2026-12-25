@@ -19,7 +19,7 @@ import httpx
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
-from .provider_errors import ProviderResponseError
+from .provider_errors import ProviderResponseError, post_with_retry
 
 _TOKEN_URL = "https://oauth2.googleapis.com/token"
 _SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
@@ -138,7 +138,7 @@ class FcmClient:
             }
         }
         headers = {"authorization": f"Bearer {self._auth.token()}"}
-        response = self._client.post(self._url, headers=headers, json=payload)
+        response = post_with_retry(self._client, self._url, headers=headers, json=payload)
         return FcmResult(status_code=response.status_code, error_code=_error_code(response))
 
 

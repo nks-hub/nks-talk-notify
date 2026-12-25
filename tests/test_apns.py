@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -82,6 +84,7 @@ def test_rejects_rsa_key(tmp_path):
         ("alert", "high", "alert", 10),
         ("alert", "normal", "alert", 5),
         ("background", "normal", "background", 5),
+        ("background", "high", "background", 5),
     ],
 )
 def test_push_type_and_priority_mapping(nc_type, nc_priority, expected_push_type, expected_priority):
@@ -212,3 +215,57 @@ def test_client_rejects_non_object_error_response(ec_key_path):
             )
     finally:
         client.close()
+
+
+def _client_with_transport(ec_key_path, handler):
+    path, _key = ec_key_path
+    client = apns.ApnsClient(str(path), key_id="k", team_id="t", topic="com.example.app")
+    for original in client._clients.values():
+        original.close()
+    client._clients = {
+        environment: httpx.Client(base_url="https://apns.invalid", transport=httpx.MockTransport(handler))
+        for environment in (apns.DEVELOPMENT_ENVIRONMENT, apns.PRODUCTION_ENVIRONMENT)
+    }
+    return client
+
+
+@pytest.mark.parametrize("failures,succeeds", [(1, True), (2, False)])
+def test_send_retries_once_on_a_connection_closed_by_apple(ec_key_path, failures, succeeds):
+    attempts = []
+
+    def handler(request):
+        attempts.append(request.headers["apns-id"])
+        if len(attempts) <= failures:
+            raise httpx.RemoteProtocolError("connection terminated", request=request)
+        return httpx.Response(200)
+
+    client = _client_with_transport(ec_key_path, handler)
+    send = dict(device_token="aa" * 32, payload={"aps": {}}, push_type="alert", priority=10)
+    try:
+        if succeeds:
+            assert client.send(**send).ok
+        else:
+            with pytest.raises(httpx.RemoteProtocolError):
+                client.send(**send)
+    finally:
+        client.close()
+    assert len(attempts) == 2
+    assert attempts[0] == attempts[1]
+
+
+def test_only_calls_expire(ec_key_path):
+    """A stored call push would ring for a call that ended long ago."""
+    seen = {}
+
+    def handler(request):
+        seen[request.headers["apns-push-type"]] = request.headers.get("apns-expiration")
+        return httpx.Response(200)
+
+    client = _client_with_transport(ec_key_path, handler)
+    try:
+        for push_type in ("voip", "alert"):
+            client.send(device_token="aa" * 32, payload={"aps": {}}, push_type=push_type, priority=10)
+    finally:
+        client.close()
+    assert 0 < int(seen["voip"]) - time.time() <= 30
+    assert seen["alert"] is None
