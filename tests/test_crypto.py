@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import base64
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
 from app import crypto
 from .conftest import make_fake_device
 
@@ -109,4 +112,20 @@ def test_invalid_base64_is_rejected_not_raised():
         device_identifier_b64="not-valid-base64!!!",
         signature_b64="also-not-base64!!!",
         public_key_pem="not a pem",
+    )
+
+
+def test_unsupported_key_algorithm_is_rejected_not_raised():
+    """An EC key on a curve OpenSSL doesn't know raises UnsupportedAlgorithm, not ValueError."""
+    der = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    p256_oid = bytes.fromhex("2a8648ce3d030107")
+    assert der.count(p256_oid) == 1
+    unknown_curve = base64.b64encode(der.replace(p256_oid, p256_oid[:-1] + b"\x55")).decode()
+    device = make_fake_device()
+    assert not crypto.verify_device_identifier_signature(
+        device_identifier_b64=device.device_identifier,
+        signature_b64=device.signature,
+        public_key_pem=f"-----BEGIN PUBLIC KEY-----\n{unknown_curve}\n-----END PUBLIC KEY-----\n",
     )

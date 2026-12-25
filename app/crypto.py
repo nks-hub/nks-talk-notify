@@ -29,7 +29,7 @@ from __future__ import annotations
 import base64
 import binascii
 
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
@@ -44,7 +44,7 @@ class InvalidPublicKey(ValueError):
 # key parses": under 2048 bits is weak enough to be a real crack target, and
 # with no upper bound a submitted key of a few hundred KB makes every
 # verify() on it disproportionately expensive -- registration is otherwise
-# free to attempt (see README Security model), so this is real amplification,
+# free to attempt (see README Security notes), so this is real amplification,
 # not a theoretical one. 8192 is generous headroom above any real identity
 # key while still bounding the cost.
 _MIN_RSA_KEY_BITS = 2048
@@ -54,7 +54,7 @@ _MAX_RSA_KEY_BITS = 8192
 def load_rsa_public_key(pem: str) -> rsa.RSAPublicKey:
     try:
         key = serialization.load_pem_public_key(pem.encode("utf-8"))
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
         raise InvalidPublicKey(str(exc)) from exc
     if not isinstance(key, rsa.RSAPublicKey):
         raise InvalidPublicKey("not an RSA public key")
