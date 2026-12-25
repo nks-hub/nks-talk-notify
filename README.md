@@ -1,5 +1,6 @@
 # nks-talk-notify
 
+[![Release](https://img.shields.io/github/v/release/nks-hub/nks-talk-notify)](https://github.com/nks-hub/nks-talk-notify/releases)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB.svg?logo=python&logoColor=white)](#requirements)
 [![Docker](https://img.shields.io/badge/Docker-python%3A3.12--slim-2496ED.svg?logo=docker&logoColor=white)](Dockerfile)
 [![Nextcloud](https://img.shields.io/badge/Nextcloud-push--v2-0082C9.svg?logo=nextcloud&logoColor=white)](#the-nextcloud-side)
@@ -8,9 +9,12 @@
 > A self-hosted push gateway for Nextcloud's push-v2 protocol. It receives signed, encrypted notifications from a Nextcloud server and hands them to Apple Push Notification service (APNs, including PushKit for calls) and Firebase Cloud Messaging (FCM HTTP v1).
 
 It was written for [OwnTalk](https://github.com/nks-hub/nks-nextcloud-talk),
-a third-party Nextcloud Talk client for Android, iOS and desktop. Nothing in
-the protocol handling is specific to that app: any client that speaks
-push-v2 and whose APNs key or Firebase project you control can use it.
+a third-party Nextcloud Talk client for Android, iOS and desktop. Another app
+can use it if you control its APNs key or Firebase project and it follows the
+contract in this README, which differs from Nextcloud's own `push-v2.md`: the
+ciphertext arrives as `nc-subject`, without the signature, and a PushKit token
+is registered in its own `voipToken` field. The official Nextcloud apps, also
+rebranded ones, do not work with it unmodified.
 
 ---
 
@@ -62,6 +66,7 @@ With Docker Compose:
 cp .env.example .env
 $EDITOR .env                  # key ids, topic, host paths of the key files
 mkdir -p data && chown 10001:10001 data   # the container runs as uid 10001
+chown 10001:10001 /path/to/key.p8 && chmod 400 /path/to/key.p8   # same for the FCM JSON
 docker compose up -d --build
 curl http://127.0.0.1:8080/health
 ```
@@ -69,10 +74,30 @@ curl http://127.0.0.1:8080/health
 Put a reverse proxy with a valid certificate in front of it and forward the
 public hostname to the published port. If the reverse proxy runs on another
 machine, set `BIND_ADDR` to this host's address on the network the proxy
-uses (not `0.0.0.0`) and `TRUSTED_PROXY_IP` to the proxy's address. A body
+uses (not `0.0.0.0`) and `TRUSTED_PROXY_IP` to the proxy's address. If it runs
+on the same machine as the container, the gateway sees the Docker network's
+gateway address instead, which is the peer address in the access log. A body
 limit of 1 MiB at the proxy matches the gateway's own limit.
 
-The only state is `DB_PATH`. Back it up like any other file. If it is lost,
+The proxy has to put the client's address last in `X-Forwarded-For`. Apache's
+`mod_proxy_http` and HAProxy's `option forwardfor` do. nginx passes on what
+the client sent unless told otherwise, which lets a client choose its own
+address and avoid the rate limit:
+
+```nginx
+proxy_set_header X-Forwarded-For $remote_addr;
+```
+
+The only state is the SQLite database at `DB_PATH`. It runs in WAL mode, so a
+copy of the `.db` file alone can miss registrations or even be empty. Back it
+up through SQLite:
+
+```bash
+docker compose exec nks-talk-notify python -c \
+  "import sqlite3; sqlite3.connect('/data/devices.db').execute(\"VACUUM INTO '/data/backup.db'\")"
+```
+
+The command fails if `backup.db` already exists. If the database is lost,
 devices register again the next time the app starts or its push token
 changes; until then Nextcloud's pushes to them are answered as `unknown`
 (within the rate described under Security notes) and Nextcloud drops its
@@ -107,18 +132,25 @@ provider is not configured is counted as `failed`, not dropped silently.
 `docker-compose.yml` additionally reads `APNS_KEY_HOST_PATH` and
 `FCM_SERVICE_ACCOUNT_HOST_PATH` (host paths of the key files, mounted
 read-only; unset ones fall back to `/dev/null`) and `BIND_ADDR` (host
-address the port is published on, default `127.0.0.1`).
+address the port is published on, default `127.0.0.1`). Compose sets
+`APNS_KEY_PATH`, `FCM_SERVICE_ACCOUNT_PATH`, `DB_PATH` and `LISTEN_HOST` inside
+the container itself, so their values in `.env` have no effect there, and
+`LISTEN_PORT` is only the published host port.
+
+After any change to `.env` or a key path run `docker compose up -d`.
+`docker compose restart` keeps the old values.
 
 Keys are never passed as environment variables. Keep the `.p8` and the JSON
 key outside the repository; `.gitignore` excludes `.env`, `*.p8`, `*.pem`,
-`secrets/` and `*service-account*.json`.
+`secrets/`, `*service-account*.json` and `*-firebase-adminsdk-*.json`.
 
 ## Apple setup
 
 1. In the Apple Developer portal, create a key with the Apple Push
-   Notifications service (APNs) capability and download the `.p8`. Note its
-   Key ID and your Team ID. One token-based key covers both the development
-   and production APNs endpoints and all your apps.
+   Notifications service (APNs) capability and download the `.p8`. Choose
+   the environment "Sandbox & Production" and the restriction "Team Scoped
+   (All Topics)"; a key limited to one environment is refused with `403` at
+   the other endpoint. Note its Key ID and your Team ID.
 2. Set `APNS_TOPIC` to the app's bundle id. PushKit uses `<bundle id>.voip`;
    no separate certificate is needed for it with token-based auth.
 3. The app needs the Push Notifications capability, a Notification Service
@@ -141,8 +173,8 @@ token.
 2. Make sure the Firebase Cloud Messaging API (V1) is enabled for the
    project.
 3. Firebase Console, Project settings, Service accounts: generate a new
-   private key. Mount the downloaded JSON read-only and point
-   `FCM_SERVICE_ACCOUNT_PATH` at it.
+   private key. With Docker Compose set `FCM_SERVICE_ACCOUNT_HOST_PATH` to
+   the downloaded JSON, otherwise point `FCM_SERVICE_ACCOUNT_PATH` at it.
 
 The gateway signs a JWT with that key, exchanges it at
 `https://oauth2.googleapis.com/token` for an access token with the
@@ -178,7 +210,7 @@ occ config:app:get notifications push_subscription_key
 ```
 
 Put that value into `NEXTCLOUD_SUBSCRIPTION_KEY` (or append it to
-`NEXTCLOUD_SUBSCRIPTION_KEYS`) and restart the gateway. The first pushes
+`NEXTCLOUD_SUBSCRIPTION_KEYS`) and apply it with `docker compose up -d`. The first pushes
 before the key is configured are rejected with `401`, and Nextcloud logs
 them as failed.
 
@@ -211,7 +243,18 @@ to every proxy, including this one.
 Answers: `200` with an empty body on success, `400` with
 `{"message": "<CODE>"}` for a missing or invalid field or a signature that
 does not verify, `403` when the `deviceIdentifier` is already registered
-under a different `userPublicKey`, `429` when rate limited.
+under a different `userPublicKey`, `429` when rate limited. A user whose
+Nextcloud identity key was regenerated also gets `403`, until the app signs in
+again and receives a new `deviceIdentifier`.
+
+Two details of the Nextcloud registration in step 1 matter here:
+
+- Send `proxyServer` without a trailing slash. Nextcloud strips it for
+  delivery but not when it deletes a device reported as `unknown`, so such a
+  registration is never cleaned up.
+- Nextcloud recognises Talk apps by the `User-Agent` of the official ones.
+  Once a user has one of those registered, Talk notifications go only to
+  devices with that kind of `User-Agent`.
 
 `DELETE /devices` with `deviceIdentifier` and `deviceIdentifierSignature` in
 a form body (never the query string) removes a registration. The signature
@@ -288,8 +331,10 @@ signature against the public key stored at registration, and sends:
   the banner appears. If the extension fails, the user sees the generic
   title.
 - to APNs PushKit (`<topic>.voip`), when Nextcloud marks the entry
-  `type=voip` and the device registered a separate VoIP token. Without a
-  VoIP token the call arrives as an ordinary alert.
+  `type=voip` and the device registered a separate VoIP token. The push
+  expires after 30 seconds, so a phone that was offline does not ring for a
+  call that is over. Without a VoIP token, or when Apple says the token is
+  dead, the call arrives as an ordinary alert.
 - to APNs as a silent `content-available` push for `type=background`
   (Nextcloud uses this to withdraw a notification).
 - to FCM, a data-only message (`{"nc-subject": …}`) with
@@ -323,9 +368,9 @@ for anything delivered through them.
 
 Access logs contain the peer address and request line. The query string is
 never logged, and provider HTTP client logging is suppressed below WARNING
-because the APNs URL contains the device token. The database file is created
-with mode `0600`; treat it and its backups as sensitive, since the push
-tokens are in clear text.
+because the APNs URL contains the device token. The database file and its
+`-wal` and `-shm` companions have mode `0600`; treat them and their backups as
+sensitive, since the push tokens are in clear text.
 
 ## Security notes
 
@@ -336,12 +381,15 @@ key registered for a `deviceIdentifier` is pinned: a later registration
 under another key gets `403`, in one atomic SQL statement. A token refresh
 under the original key is accepted.
 
-What this does not prevent: somebody who learns a `deviceIdentifier` before
-its owner registers could register first and block the real device. Doing
-that needs values internal to the Nextcloud server. Closing it would
-require the client to send its user id so the gateway could compare against
-Nextcloud's identity-proof endpoint, which the current protocol does not
-include.
+What this does not prevent: somebody can register a `deviceIdentifier` before
+its owner does and block the real device, which then gets `403`. The
+identifier is a SHA-512 of the user's cloud id and the numeric id of the
+session token, so it can be guessed for a known user by trying token ids.
+The attacker receives no notifications this way, since the entries Nextcloud
+signs do not verify against the attacker's key. Closing the gap would require
+the client to send its cloud id, as `push-v2.md` describes for `409`, and the
+gateway to compare the key with the one that Nextcloud server publishes.
+Neither is implemented.
 
 `POST /notifications` is authenticated twice: by the subscription key, and
 per entry by the RSA signature against the pinned key, which only the
@@ -354,9 +402,12 @@ most 16,384 entries. This limits replays; it cannot remove them, and
 Nextcloud's own proxy has the same exposure.
 
 Other limits in `app/server.py`: request bodies over 1 MiB get `413`; a
-negative or non-numeric `Content-Length` gets `400`; each connection has a
-10-second socket timeout; `/devices` is limited to 20 requests per minute
-per client address and `/notifications` to 120; a batch is capped at 100
+negative or non-numeric `Content-Length`, or a body that is not valid UTF-8,
+gets `400`; a chunked request gets `411`; a connection is dropped after 10
+seconds without data, or when the request has not arrived within 30 seconds;
+`/devices` is limited to 20 requests per minute per client address and
+`/notifications` to 600, and the same number may come at once; a batch is
+capped at 100
 entries; `subject` must be exactly the length of an RSA-2048 ciphertext; at
 most 10 devices per hour, across all servers, are reported to Nextcloud as
 `unknown` (unregistered here or declared dead by the provider), and beyond
@@ -365,33 +416,39 @@ token sent to the wrong environment the same way as a dead one, and a
 misconfiguration or a lost database should not wipe every registration on
 the Nextcloud side at once.
 
-Nothing limits how many devices can be registered. Each row costs the
-caller an RSA key pair, not more; watch disk usage and the `/health` device
-count if that becomes a concern.
+Nothing limits how many devices can be registered in total. One key pair can
+sign any number of made-up identifiers, so only the rate limit slows a caller
+down; watch disk usage and the `/health` device count.
 
 ## Operations
 
-Logs go to stdout with UTC timestamps. Each `POST /notifications` logs its
-outcome per entry. `APNs push failed: status=... reason=...` gives Apple's
+Logs go to stdout with UTC timestamps. Every request leaves an access line;
+an entry of a `POST /notifications` batch gets a line of its own when it is
+refused or fails, not when it is delivered, already delivered, or addressed to
+an unregistered device. `APNs push failed: status=... reason=...` gives Apple's
 reason: `BadDeviceToken` is a dead token or an environment mismatch,
 `BadTopic` a wrong `APNS_TOPIC`, `InvalidProviderToken` a wrong Key ID or
 Team ID or a revoked key. FCM failures log the HTTP status and FCM error
-code; a failing OAuth exchange points at the service account key, the
-project or the clock rather than at device tokens. Behind a reverse proxy,
+code. `provider=fcm error=HTTPStatusError status=...` is a failed OAuth
+exchange, which points at the service account key, the project or the clock
+rather than at device tokens. Behind a reverse proxy,
 the access log shows the proxy's address, not the client's.
 
-To rotate the APNs key, create a new key, mount it, update `APNS_KEY_ID` and
-the key path, restart, confirm a real notification arrives, then revoke the
-old key. The FCM service account key rotates the same way. Clients need no
-change in either case.
+To rotate the APNs key, create a new key, make it readable for uid 10001 as
+under Installation, update `APNS_KEY_ID` and `APNS_KEY_HOST_PATH`, run
+`docker compose up -d`, confirm a real notification arrives, then revoke the
+old key. The FCM service account key rotates the same way through
+`FCM_SERVICE_ACCOUNT_HOST_PATH`. Clients need no change in either case.
 
 When notifications do not arrive, check in this order: `GET /health`
-through the public URL; whether the device count grows when a phone
-registers; whether Nextcloud posts to the gateway at all (nothing in the
-gateway log usually means `subscription_aware_server` or the key is missing,
-cron is not running, or the client registered a different `proxyServer`;
-Nextcloud logs `Could not send notification to push server` with the
-gateway's answer); then the provider errors above.
+through the public URL; whether a new phone's registration shows up as
+`POST /devices` with `200`; whether Nextcloud posts to the gateway at all (no
+`POST /notifications` line means cron is not running or the client registered
+a different `proxyServer`); whether those lines say `401`, which means
+`subscription_aware_server` is not set on that Nextcloud server or its key is
+not configured here; then the provider errors above. Nextcloud logs a refused
+request as `Could not send notification to push server`, but it does not log
+the `failed` count.
 
 When testing against a live gateway, register synthetic devices with a
 preimage that no real registration can produce (for example a
@@ -401,8 +458,12 @@ delete them in the same script, so they do not linger in the device count.
 ## Limitations
 
 - One process, one SQLite file. Not built for horizontal scaling.
-- No retry queue. A push that fails at the provider is reported to
-  Nextcloud as `failed`; Nextcloud logs it and does not resend it.
+- No retry queue. A request is repeated once when the provider closes the
+  connection under it. Any other failure is reported to Nextcloud as
+  `failed`, and Nextcloud does not resend it.
+- The entries of a batch are sent one after another, with a 10-second timeout
+  each. While a provider is unreachable, the Nextcloud process that sends the
+  batch waits for its own HTTP timeout.
 - The first-registration squatting gap described above.
 - Registrations made before clients sent `pushProvider` are routed by token
   shape, and APNs ones of them by `APNS_USE_SANDBOX`.
