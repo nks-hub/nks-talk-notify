@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from app import apns, fcm
-from app.config import Config
+from app.config import Config, ConfigError
 from app.db import DeviceStore
 from app.server import App, ReplayGuard, token_kind
 from app.provider_errors import ProviderResponseError
@@ -40,6 +40,20 @@ class FakeApnsClient:
             }
         )
         return self.result
+
+
+class DeadTokensApnsClient(FakeApnsClient):
+    """Answers 410 for the listed tokens and accepts every other one."""
+
+    def __init__(self, *dead_tokens):
+        super().__init__(OK_RESULT)
+        self.dead_tokens = dead_tokens
+
+    def send(self, **kwargs):
+        result = super().send(**kwargs)
+        if kwargs["device_token"] in self.dead_tokens:
+            return apns.ApnsResult(status_code=410, apns_id=None, reason="Unregistered")
+        return result
 
 
 class FakeFcmClient:
@@ -396,10 +410,12 @@ def test_a_dead_pushkit_token_does_not_forget_the_device(app, fake_device):
     form = _register_form(fake_device)
     form["voipToken"] = "bb" * 32
     app.register_device(_as_qs_dict(form))
-    app.apns_client.result = apns.ApnsResult(status_code=410, apns_id=None, reason="Unregistered")
+    app.apns_client = DeadTokensApnsClient("bb" * 32)
     status, body = app.send_notifications(_notif_form([_call_entry(app, fake_device)]))
     assert status == HTTPStatus.OK
-    assert body == {"unknown": [], "failed": 1}
+    assert body == {"unknown": [], "failed": 0}
+    assert [call["push_type"] for call in app.apns_client.calls] == ["voip", "alert"]
+    assert app.apns_client.calls[1]["device_token"] == "aa" * 32
     device = app.store.get(fake_device.device_identifier)
     assert device is not None
     assert device.voip_token is None
@@ -729,13 +745,13 @@ def test_token_kind_apns_rejects_odd_hex_length():
     # 63 hex chars -- not a whole number of bytes, must not match APNs
     # specifically (an all-hex string this long still matches the FCM
     # whitelist -- that fallback is intended, this test is about APNs only)
-    assert _APNS_TOKEN_RE.match("a" * 63) is None
+    assert _APNS_TOKEN_RE.fullmatch("a" * 63) is None
 
 
 def test_token_kind_apns_rejects_too_long():
     from app.server import _APNS_TOKEN_RE
 
-    assert _APNS_TOKEN_RE.match("aa" * 101) is None  # 202 hex chars, over the 200 ceiling
+    assert _APNS_TOKEN_RE.fullmatch("aa" * 101) is None  # 202 hex chars, over the 200 ceiling
 
 
 def test_token_kind_fcm():
@@ -994,3 +1010,108 @@ def test_config_fcm_only_is_valid(tmp_path):
     )
     assert config.fcm_enabled
     assert not config.apns_enabled
+
+
+# --- hostile or malformed input ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("deviceIdentifier", ["x"]),
+        ("pushTokenHash", 1),
+        ("subject", 5),
+        ("signature", None),
+        ("type", []),
+        ("priority", {}),
+    ],
+)
+def test_notifications_wrong_field_type_does_not_abort_batch(app, fake_device, field, value):
+    app.register_device(_as_qs_dict(_register_form(fake_device)))
+    good = _call_entry(app, fake_device)
+    status, body = app.send_notifications(_notif_form([{**good, field: value}, good]))
+    assert status == HTTPStatus.OK
+    assert body == {"unknown": [], "failed": 1}
+    assert len(app.apns_client.calls) == 1
+
+
+def test_notifications_unexpected_error_does_not_abort_batch(app):
+    devices = [make_fake_device(f'["unexpected-{i}","1"]'.encode()) for i in range(2)]
+    for device in devices:
+        app.register_device(_as_qs_dict(_register_form(device)))
+
+    class FirstCallCrashes(FakeApnsClient):
+        def send(self, **kwargs):
+            result = super().send(**kwargs)
+            if len(self.calls) == 1:
+                raise RuntimeError("unexpected")
+            return result
+
+    app.apns_client = FirstCallCrashes(OK_RESULT)
+    entries = [_call_entry(app, device) for device in devices]
+    status, body = app.send_notifications(_notif_form(entries))
+    assert status == HTTPStatus.OK
+    assert body == {"unknown": [], "failed": 1}
+    assert len(app.apns_client.calls) == 2
+
+
+def test_notifications_replay_with_reencoded_signature_is_dropped(app, fake_device):
+    """base64 of 256 bytes leaves four unused bits, so one signature has 16 spellings."""
+    app.register_device(_as_qs_dict(_register_form(fake_device)))
+    entry = _call_entry(app, fake_device)
+    app.send_notifications(_notif_form([entry]))
+
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    signature = entry["signature"]
+    respelled = signature[:-3] + alphabet[alphabet.index(signature[-3]) ^ 1] + "=="
+    assert respelled != signature
+    assert base64.b64decode(respelled) == base64.b64decode(signature)
+
+    status, body = app.send_notifications(_notif_form([{**entry, "signature": respelled}]))
+    assert body == {"unknown": [], "failed": 0}
+    assert len(app.apns_client.calls) == 1
+
+
+def test_notifications_repeated_unknown_device_uses_one_deletion(app):
+    entry = {"deviceIdentifier": "gone", "pushTokenHash": "x", "subject": "x", "signature": "x"}
+    other = {**entry, "deviceIdentifier": "also-gone"}
+    status, body = app.send_notifications(_notif_form([entry] * 12 + [other]))
+    assert body == {"unknown": ["gone", "also-gone"], "failed": 0}
+
+
+def test_notifications_dead_token_keeps_a_registration_refreshed_meanwhile(app, fake_device):
+    app.register_device(_as_qs_dict(_register_form(fake_device)))
+
+    class RefreshesDuringSend(FakeApnsClient):
+        def send(self, **kwargs):
+            form = _register_form(fake_device)
+            form["pushToken"] = "cc" * 32
+            app.register_device(_as_qs_dict(form))
+            return super().send(**kwargs)
+
+    app.apns_client = RefreshesDuringSend(
+        apns.ApnsResult(status_code=410, apns_id=None, reason="Unregistered")
+    )
+    status, body = app.send_notifications(_notif_form([_call_entry(app, fake_device)]))
+    assert body == {"unknown": [], "failed": 1}
+    assert app.store.get(fake_device.device_identifier).push_token == "cc" * 32
+
+
+@pytest.mark.parametrize("field", ["pushToken", "voipToken"])
+def test_register_rejects_a_token_with_trailing_newline(app, fake_device, field):
+    form = _register_form(fake_device)
+    form[field] = "bb" * 32 + "\n"
+    status, _body = app.register_device(_as_qs_dict(form))
+    assert status == HTTPStatus.BAD_REQUEST
+
+
+def test_notification_form_ignores_an_absurd_index(app):
+    status, body = app.send_notifications({f"notifications[{'9' * 5000}]": ["{}"]})
+    assert status == HTTPStatus.OK
+    assert body == {"unknown": [], "failed": 0}
+
+
+def test_config_rejects_non_numeric_port(monkeypatch):
+    monkeypatch.setenv("LISTEN_PORT", "http")
+    with pytest.raises(ConfigError):
+        Config.from_env()

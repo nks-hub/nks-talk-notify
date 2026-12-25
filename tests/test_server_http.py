@@ -3,10 +3,16 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
 from http import HTTPStatus
+from pathlib import Path
 from urllib.parse import urlencode
 
 import pytest
@@ -502,3 +508,110 @@ def test_main_suppresses_httpx_request_urls(monkeypatch):
         assert httpx_log.level == logging.WARNING
     finally:
         httpx_log.setLevel(original_level)
+
+
+# --- malformed requests get an answer, not a dropped connection ---------------
+
+
+def _raw_request(base_url: str, request: bytes) -> bytes:
+    host, port = base_url.removeprefix("http://").split(":")
+    with socket.create_connection((host, int(port)), timeout=5) as sock:
+        sock.sendall(request)
+        response = b""
+        while chunk := sock.recv(4096):
+            response += chunk
+    return response
+
+
+def _raw_post(path: str, body: bytes, *headers: bytes) -> bytes:
+    lines = [f"POST {path} HTTP/1.1".encode(), b"Host: x", b"Content-Length: %d" % len(body), *headers]
+    return b"\r\n".join(lines) + b"\r\n\r\n" + body
+
+
+@pytest.mark.parametrize(
+    "request_bytes,status",
+    [
+        (_raw_post("/devices", b"\xff\xfe"), 400),
+        (_raw_post("/notifications", b"", b"X-Nextcloud-Subscription-Key: \xe9"), 401),
+        (b"GET http://[/health HTTP/1.1\r\nHost: x\r\n\r\n", 404),
+        (b"PUT /devices HTTP/1.1\r\nHost: x\r\n\r\n", 501),
+        (b"POST /notifications HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 411),
+    ],
+    ids=["invalid-utf8", "non-ascii-key", "invalid-target", "unknown-method", "chunked"],
+)
+def test_malformed_request_gets_a_status(tmp_path, request_bytes, status):
+    base_url, _fake, server, store = _start_live_server(tmp_path, nextcloud_subscription_key="key")
+    try:
+        response = _raw_request(base_url, request_bytes)
+    finally:
+        server.shutdown()
+        server.server_close()
+        store.close()
+    assert response.startswith(b"HTTP/1.1 %d " % status)
+
+
+def test_garbage_request_line_gets_an_answer(live_server):
+    base_url, _fake = live_server
+    assert b"BAD_REQUEST" in _raw_request(base_url, b"GARBAGE\r\n\r\n")
+
+
+def test_malformed_request_line_does_not_leak_or_forge_log_lines(live_server, caplog):
+    base_url, _fake = live_server
+    with caplog.at_level(logging.INFO, logger="nks-talk-notify"):
+        _raw_request(base_url, b"DELETE /devices?deviceIdentifier=SECRET value HTTP/1.1\r\n\r\n")
+        _raw_request(base_url, b"GET /a\x1b[2Jb\x0bc HTTP/1.1\r\nHost: x\r\n\r\n")
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "SECRET" not in messages
+    assert "\x1b" not in messages
+
+
+def test_unexpected_handler_error_is_a_500(tmp_path):
+    base_url, _fake, server, store = _start_live_server(tmp_path)
+    store.close()  # every query now raises
+    try:
+        response = _raw_request(base_url, b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert response.startswith(b"HTTP/1.1 500 ")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a real SIGTERM")
+def test_sigterm_stops_the_process(tmp_path, ec_key_file):
+    env = {
+        **os.environ,
+        "APNS_KEY_PATH": str(ec_key_file),
+        "APNS_KEY_ID": "k",
+        "APNS_TEAM_ID": "t",
+        "DB_PATH": str(tmp_path / "devices.db"),
+        "LISTEN_HOST": "127.0.0.1",
+        "LISTEN_PORT": "0",
+    }
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-m", "app"],
+        env=env,
+        cwd=Path(__file__).resolve().parent.parent,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        assert any("listening on" in line for line in process.stdout)
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=5) == 0
+    finally:
+        process.kill()
+        process.stdout.close()
+
+
+def test_main_reports_an_unreadable_provider_key(monkeypatch, tmp_path, caplog):
+    from app.__main__ import main
+
+    empty_key = tmp_path / "empty.p8"
+    empty_key.touch()  # what an unset docker-compose key mount looks like
+    monkeypatch.setenv("APNS_KEY_PATH", str(empty_key))
+    monkeypatch.setenv("APNS_KEY_ID", "k")
+    monkeypatch.setenv("APNS_TEAM_ID", "t")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "devices.db"))
+    assert main() == 1
+    assert "configuration error" in caplog.text

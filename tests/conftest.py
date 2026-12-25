@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 
 
 @dataclass
@@ -48,3 +48,14 @@ def make_fake_device(preimage: bytes = b'["alice@cloud.example","42"]') -> FakeD
 @pytest.fixture
 def fake_device() -> FakeDevice:
     return make_fake_device()
+
+
+@pytest.fixture
+def ec_key_file(tmp_path):
+    path = tmp_path / "apns.p8"
+    path.write_bytes(
+        ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
+    return path

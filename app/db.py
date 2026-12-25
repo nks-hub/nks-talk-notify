@@ -8,10 +8,10 @@ deviceIdentifier and hijacking delivery of their notifications. A device is
 free to update its `push_token` (app reinstall, APNs token rotation) as long
 as it keeps proving ownership of the original private key.
 
-# ponytail: a single process-wide lock serializes writes; SQLite in WAL mode
-# handles concurrent readers fine at this scale. Upgrade to a connection pool
-# / per-request connections only if this proxy ever needs more throughput
-# than a single writer thread can give it.
+All request threads share one connection, so one lock serializes every use of
+it. Reads need it as much as writes: two threads executing the same statement
+on a shared connection reset each other's cursor, which surfaces as
+sqlite3.InterfaceError or as the wrong row.
 """
 from __future__ import annotations
 
@@ -62,10 +62,27 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _restrict_to_owner(db_path: str) -> None:
+    """S8: push tokens are sensitive, so the database is owner-only.
+
+    Runs before SQLite opens the file, because SQLite gives a new -wal/-shm
+    the mode the database has at that moment. Ones left behind by a killed
+    process keep their old mode and are fixed up here.
+    """
+    try:
+        os.close(os.open(db_path, os.O_CREAT | os.O_RDWR, 0o600))
+        for path in (db_path, f"{db_path}-wal", f"{db_path}-shm"):
+            if os.path.exists(path):
+                os.chmod(path, 0o600)
+    except OSError:
+        pass  # e.g. a filesystem without permissions; opening it decides
+
+
 class DeviceStore:
     def __init__(self, db_path: str):
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        _restrict_to_owner(db_path)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
@@ -82,10 +99,6 @@ class DeviceStore:
         if "voip_token" not in columns:
             self._conn.execute("ALTER TABLE devices ADD COLUMN voip_token TEXT")
         self._conn.commit()
-        try:
-            os.chmod(db_path, 0o600)  # S8: push tokens are sensitive, owner-only
-        except OSError:
-            pass  # e.g. read-only filesystem in some test setups; not fatal
 
     def close(self) -> None:
         self._conn.close()
@@ -102,12 +115,13 @@ class DeviceStore:
                 raise
 
     def get(self, device_identifier: str) -> Optional[Device]:
-        row = self._conn.execute(
-            "SELECT device_identifier, user_public_key, push_token, push_token_hash,"
-            " push_provider, push_environment, voip_token, created_at, updated_at"
-            " FROM devices WHERE device_identifier = ?",
-            (device_identifier,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT device_identifier, user_public_key, push_token, push_token_hash,"
+                " push_provider, push_environment, voip_token, created_at, updated_at"
+                " FROM devices WHERE device_identifier = ?",
+                (device_identifier,),
+            ).fetchone()
         return Device(*row) if row else None
 
     def register(
@@ -171,25 +185,31 @@ class DeviceStore:
                 raise PublicKeyMismatch(device_identifier)
         return self.get(device_identifier)  # type: ignore[return-value]
 
-    def clear_voip_token(self, device_identifier: str) -> None:
+    def clear_voip_token(self, device_identifier: str, voip_token: str) -> None:
         """Forget only the PushKit registration.
 
         APNs refusing a VoIP token says nothing about the ordinary one, so the
         device keeps its row and its alert delivery; the next registration
-        brings a fresh PushKit token with it.
+        brings a fresh PushKit token with it. `voip_token` is the refused one:
+        a token registered while the push was in flight is left alone.
         """
         with self._write() as cur:
             cur.execute(
                 "UPDATE devices SET voip_token = NULL, updated_at = ?"
-                " WHERE device_identifier = ?",
-                (_now(), device_identifier),
+                " WHERE device_identifier = ? AND voip_token = ?",
+                (_now(), device_identifier, voip_token),
             )
 
-    def delete(self, device_identifier: str) -> bool:
+    def delete(self, device_identifier: str, push_token: Optional[str] = None) -> bool:
+        """Delete a device; with `push_token`, only while it still has that token."""
         with self._write() as cur:
-            cur.execute("DELETE FROM devices WHERE device_identifier = ?", (device_identifier,))
+            cur.execute(
+                "DELETE FROM devices WHERE device_identifier = ? AND push_token = COALESCE(?, push_token)",
+                (device_identifier, push_token),
+            )
             return cur.rowcount > 0
 
     def count(self) -> int:
-        (n,) = self._conn.execute("SELECT COUNT(*) FROM devices").fetchone()
+        with self._lock:
+            (n,) = self._conn.execute("SELECT COUNT(*) FROM devices").fetchone()
         return int(n)

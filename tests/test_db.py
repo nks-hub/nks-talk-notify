@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+import stat
+import threading
+
 import pytest
 
 from app.db import DeviceStore, PublicKeyMismatch
@@ -141,3 +145,68 @@ def test_existing_database_is_migrated_without_changing_legacy_row(tmp_path):
         assert device.updated_at == "2026-01-02T00:00:00Z"
     finally:
         migrated.close()
+
+
+def test_delete_only_matches_the_expected_push_token(store):
+    store.register(device_identifier="id-1", user_public_key="pubkey-1", push_token="new", push_token_hash="hash")
+    assert store.delete("id-1", push_token="old") is False
+    assert store.get("id-1") is not None
+    assert store.delete("id-1", push_token="new") is True
+
+
+def test_clear_voip_token_keeps_a_newer_one(store):
+    store.register(
+        device_identifier="id-1",
+        user_public_key="pubkey-1",
+        push_token="token",
+        push_token_hash="hash",
+        voip_token="new",
+    )
+    store.clear_voip_token("id-1", "old")
+    assert store.get("id-1").voip_token == "new"
+    store.clear_voip_token("id-1", "new")
+    assert store.get("id-1").voip_token is None
+
+
+def test_concurrent_reads_and_writes_share_the_connection(store):
+    """Unlocked reads raised sqlite3.InterfaceError or returned another thread's row."""
+    ids = [f"id-{i}" for i in range(8)]
+    for device_id in ids:
+        store.register(device_identifier=device_id, user_public_key="k", push_token=device_id, push_token_hash="h")
+    errors = []
+    start = threading.Barrier(len(ids))
+
+    def work(device_id):
+        start.wait()
+        try:
+            for i in range(1500):
+                device = store.get(device_id)
+                assert device is not None and device.device_identifier == device_id
+                if i % 100 == 0:
+                    store.count()
+                    store.register(
+                        device_identifier=device_id, user_public_key="k", push_token=device_id, push_token_hash="h"
+                    )
+        except Exception as exc:
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=work, args=(device_id,)) for device_id in ids]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_database_and_wal_are_owner_only(tmp_path):
+    path = tmp_path / "devices.db"
+    previous_umask = os.umask(0o022)
+    try:
+        store = DeviceStore(str(path))
+        store.register(device_identifier="id-1", user_public_key="k", push_token="t", push_token_hash="h")
+        modes = {f.name: stat.S_IMODE(f.stat().st_mode) for f in tmp_path.iterdir()}
+        store.close()
+    finally:
+        os.umask(previous_umask)
+    assert modes == {"devices.db": 0o600, "devices.db-wal": 0o600, "devices.db-shm": 0o600}

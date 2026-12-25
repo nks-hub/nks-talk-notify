@@ -2,11 +2,12 @@
 
 Deliberately built on stdlib http.server instead of a web framework — three
 routes and no templating/routing needs don't justify the dependency. See
-README.md "Endpointy" for the wire contract each route implements and the
-exact Nextcloud source lines it was verified against.
+README.md "How a notification travels" and "Client registration" for the
+wire contract each route implements.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import heapq
 import hmac
@@ -23,14 +24,14 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from . import apns, crypto, fcm
+from . import __version__, apns, crypto, fcm
 from .config import Config
 from .db import Device, DeviceStore, PublicKeyMismatch
 from .provider_errors import ProviderResponseError
 
 log = logging.getLogger("nks-talk-notify")
 
-_NOTIFICATION_KEY_RE = re.compile(r"^notifications\[(\d+)\]$")
+_NOTIFICATION_KEY_RE = re.compile(r"notifications\[([0-9]{1,9})\]")
 
 # S2: charset stays strict (lowercase hex only -- matches how the client
 # hashes it for Nextcloud's own pushTokenHash, and closes the path-injection
@@ -39,19 +40,19 @@ _NOTIFICATION_KEY_RE = re.compile(r"^notifications\[(\d+)\]$")
 # say device token length isn't guaranteed stable, and real devices have
 # been observed handing back 160-char (80-byte) tokens. 64-200 hex chars,
 # always an even count of hex digits (whole bytes).
-_APNS_TOKEN_RE = re.compile(r"^(?:[0-9a-f]{2}){32,100}$")
+_APNS_TOKEN_RE = re.compile(r"(?:[0-9a-f]{2}){32,100}")
 # FCM registration tokens have no Google-documented fixed length or exact
 # charset, but are always base64url-ish (real-world tokens use this alphabet,
 # never APNs' plain lowercase hex) -- a strict whitelist, not "anything that
 # isn't an APNs token", since this also gets sent on to Google's API.
-_FCM_TOKEN_RE = re.compile(r"^[A-Za-z0-9_:-]{32,4096}$")
+_FCM_TOKEN_RE = re.compile(r"[A-Za-z0-9_:-]{32,4096}")
 
 
 def token_kind(push_token: str) -> Optional[str]:
     """Infer a provider for registrations predating pushProvider."""
-    if _APNS_TOKEN_RE.match(push_token):
+    if _APNS_TOKEN_RE.fullmatch(push_token):
         return "apns"
-    if _FCM_TOKEN_RE.match(push_token):
+    if _FCM_TOKEN_RE.fullmatch(push_token):
         return "fcm"
     return None
 
@@ -275,9 +276,9 @@ class App:
 
         kind = push_provider or token_kind(push_token)
         valid_token = (
-            _APNS_TOKEN_RE.match(push_token)
+            _APNS_TOKEN_RE.fullmatch(push_token)
             if kind == "apns"
-            else _FCM_TOKEN_RE.match(push_token) if kind == "fcm" else None
+            else _FCM_TOKEN_RE.fullmatch(push_token) if kind == "fcm" else None
         )
         if valid_token is None:  # S2: path-injection guard, cheap so check first
             return HTTPStatus.BAD_REQUEST, {"message": "INVALID_PUSH_TOKEN"}
@@ -295,7 +296,7 @@ class App:
         # PushKit has a device token of its own, in the same shape as the
         # ordinary APNs one and never equal to it. Only iOS has one at all.
         if voip_token is not None and (
-            kind != "apns" or not _APNS_TOKEN_RE.match(voip_token)
+            kind != "apns" or not _APNS_TOKEN_RE.fullmatch(voip_token)
         ):
             return HTTPStatus.BAD_REQUEST, {"message": "INVALID_VOIP_TOKEN"}
 
@@ -353,101 +354,120 @@ class App:
 
         for raw in entries:
             try:
-                notif = json.loads(raw)
-                device_identifier = notif["deviceIdentifier"]
-                push_token_hash = notif["pushTokenHash"]
-                subject = notif["subject"]
-                signature = notif["signature"]
-                nc_priority = notif.get("priority", "normal")
-                nc_type = notif.get("type", "alert")
-            except (json.JSONDecodeError, KeyError, TypeError):
+                accepted = self._process_entry(raw, unknown)
+            except Exception:  # one entry must never cost the rest of the batch
+                log.exception("notification entry failed unexpectedly")
+                accepted = False
+            if not accepted:
                 failed += 1
-                continue
-
-            # "unknown" is destructive (Nextcloud deletes its record on it), so
-            # a lookup miss must win over any other validation of this entry --
-            # never let a malformed field turn a genuinely unknown device into
-            # a "failed" instead.
-            device = self.store.get(device_identifier)
-            if device is None:
-                if self.deletion_breaker.allow("fleet"):
-                    unknown.append(device_identifier)
-                else:
-                    log.error(
-                        "deletion breaker tripped -- refusing another destructive lookup-miss response"
-                    )
-                    failed += 1
-                continue
-
-            if device.push_token_hash != push_token_hash:
-                log.warning("pushTokenHash mismatch for a known deviceIdentifier")
-                failed += 1
-                continue
-
-            if len(subject) != _EXPECTED_SUBJECT_B64_LEN:  # S4
-                log.warning("subject has the wrong length for an RSA-2048 ciphertext")
-                failed += 1
-                continue
-
-            if not crypto.verify_subject_signature(
-                subject_b64=subject, signature_b64=signature, public_key_pem=device.user_public_key
-            ):
-                log.warning("subject signature failed verification")
-                failed += 1
-                continue
-
-            replay_key = (device_identifier, signature)
-            replay_state = self.replay_guard.reserve(replay_key)  # S5
-            if replay_state is True:
-                continue  # already delivered once, silently drop the repeat
-            if replay_state is False:
-                failed += 1  # another request is still delivering it
-                continue
-            replay_lease = replay_state
-
-            try:
-                kind = device.push_provider or token_kind(device.push_token)
-                if kind == "apns":
-                    forget = self._send_via_apns(device, subject, nc_type, nc_priority)
-                elif kind == "fcm":
-                    forget = self._send_via_fcm(device.push_token, subject, nc_priority)
-                else:
-                    forget = None  # defensive: registration already rejects anything else
-            except (httpx.HTTPError, ProviderResponseError) as exc:
-                log.warning(
-                    "push provider request failed: provider=%s error=%s",
-                    kind,
-                    type(exc).__name__,
-                )
-                forget = None
-            except Exception:
-                self.replay_guard.release(replay_key, replay_lease)
-                raise
-
-            if forget is None:
-                self.replay_guard.release(replay_key, replay_lease)
-                failed += 1
-            elif forget:
-                try:
-                    if self.deletion_breaker.allow("fleet"):
-                        self.store.delete(device_identifier)
-                        unknown.append(device_identifier)
-                    else:
-                        log.error(
-                            "deletion breaker tripped -- refusing to forget a dead-token registration "
-                            "(deletions exceeded the "
-                            "hourly budget). Likely cause: the APNs environment or FCM credentials don't match what "
-                            "your devices actually registered under -- check that before assuming devices are gone."
-                        )
-                        failed += 1
-                finally:
-                    self.replay_guard.release(replay_key, replay_lease)
-            else:
-                if not self.replay_guard.commit(replay_key, replay_lease):
-                    log.error("replay lease state was lost after provider acceptance")
-                    failed += 1
 
         return HTTPStatus.OK, {"unknown": unknown, "failed": failed}
+
+    def _process_entry(self, raw: str, unknown: list[str]) -> bool:
+        """Deliver one entry. Returns False when it counts as `failed`.
+
+        Appends the deviceIdentifier to `unknown` when Nextcloud should drop
+        its registration.
+        """
+        try:
+            notif = json.loads(raw)
+            device_identifier = notif["deviceIdentifier"]
+            push_token_hash = notif["pushTokenHash"]
+            subject = notif["subject"]
+            signature = notif["signature"]
+            nc_priority = notif.get("priority", "normal")
+            nc_type = notif.get("type", "alert")
+        except (ValueError, KeyError, TypeError):
+            return False
+        if not isinstance(device_identifier, str):
+            return False
+
+        if device_identifier in unknown:
+            return True  # already reported by this response, don't spend the breaker again
+
+        # "unknown" is destructive (Nextcloud deletes its record on it), so
+        # a lookup miss must win over any other validation of this entry --
+        # never let a malformed field turn a genuinely unknown device into
+        # a "failed" instead.
+        device = self.store.get(device_identifier)
+        if device is None:
+            if not self.deletion_breaker.allow("fleet"):
+                log.error("deletion breaker tripped -- refusing another destructive lookup-miss response")
+                return False
+            unknown.append(device_identifier)
+            return True
+
+        if not all(isinstance(v, str) for v in (push_token_hash, subject, signature, nc_priority, nc_type)):
+            log.warning("notification entry has a field of the wrong type")
+            return False
+
+        if device.push_token_hash != push_token_hash:
+            log.warning("pushTokenHash mismatch for a known deviceIdentifier")
+            return False
+
+        if len(subject) != _EXPECTED_SUBJECT_B64_LEN:  # S4
+            log.warning("subject has the wrong length for an RSA-2048 ciphertext")
+            return False
+
+        if not crypto.verify_subject_signature(
+            subject_b64=subject, signature_b64=signature, public_key_pem=device.user_public_key
+        ):
+            log.warning("subject signature failed verification")
+            return False
+
+        # Keyed by the re-encoded signature: base64 leaves unused bits in the
+        # last character, so the same signature has several valid spellings.
+        replay_key = (device_identifier, base64.b64encode(base64.b64decode(signature)).decode("ascii"))
+        replay_state = self.replay_guard.reserve(replay_key)  # S5
+        if replay_state is True:
+            return True  # already delivered once, silently drop the repeat
+        if replay_state is False:
+            return False  # another request is still delivering it
+        replay_lease = replay_state
+
+        delivered = False
+        try:
+            forget = self._send(device, subject, nc_type, nc_priority)
+            if forget is None:
+                return False
+            if forget:
+                return self._forget_device(device, unknown)
+            delivered = True
+        finally:
+            if not delivered:
+                self.replay_guard.release(replay_key, replay_lease)
+
+        if not self.replay_guard.commit(replay_key, replay_lease):
+            log.error("replay lease state was lost after provider acceptance")
+            return False
+        return True
+
+    def _send(self, device: Device, subject: str, nc_type: str, nc_priority: str) -> Optional[bool]:
+        """Route to the device's provider; see _send_via_apns for the result."""
+        kind = device.push_provider or token_kind(device.push_token)
+        try:
+            if kind == "apns":
+                return self._send_via_apns(device, subject, nc_type, nc_priority)
+            if kind == "fcm":
+                return self._send_via_fcm(device.push_token, subject, nc_priority)
+        except (httpx.HTTPError, ProviderResponseError) as exc:
+            log.warning("push provider request failed: provider=%s error=%s", kind, type(exc).__name__)
+        return None
+
+    def _forget_device(self, device: Device, unknown: list[str]) -> bool:
+        if not self.deletion_breaker.allow("fleet"):
+            log.error(
+                "deletion breaker tripped -- refusing to forget a dead-token registration "
+                "(deletions exceeded the "
+                "hourly budget). Likely cause: the APNs environment or FCM credentials don't match what "
+                "your devices actually registered under -- check that before assuming devices are gone."
+            )
+            return False
+        if not self.store.delete(device.device_identifier, push_token=device.push_token):
+            log.info("device registered a new token while the old one was refused, keeping it")
+            return False
+        unknown.append(device.device_identifier)
+        return True
 
     def _send_via_apns(
         self,
@@ -472,27 +492,31 @@ class App:
         if push_type == "voip" and not device.voip_token:
             push_type = "alert"
         device_token = device.voip_token if push_type == "voip" else device.push_token
-        payload = apns.build_payload(push_type=push_type, encrypted_subject_b64=subject)
-        result = self.apns_client.send(
-            device_token=device_token,
-            payload=payload,
-            push_type=push_type,
-            priority=priority,
-            environment=device.push_environment,
-        )
+        result = self._apns_send(device, device_token, push_type, priority, subject)
+        if push_type == "voip" and result.should_forget_device:
+            # Only the PushKit registration is gone; alert delivery to this
+            # device is untouched, so the row stays and the call goes there.
+            log.info("APNs reason=%s for a VoIP token, forgetting only that", result.reason)
+            self.store.clear_voip_token(device.device_identifier, device.voip_token)
+            result = self._apns_send(device, device.push_token, "alert", priority, subject)
         if result.ok:
             return False
         if result.should_forget_device:
-            if push_type == "voip":
-                # Only the PushKit registration is gone; alert delivery to this
-                # device is untouched, so the row stays and Nextcloud keeps it.
-                log.info("APNs reason=%s for a VoIP token, forgetting only that", result.reason)
-                self.store.clear_voip_token(device.device_identifier)
-                return None
             log.info("APNs reason=%s for a device, forgetting it", result.reason)
             return True
         log.warning("APNs push failed: status=%s reason=%s", result.status_code, result.reason)
         return None
+
+    def _apns_send(
+        self, device: Device, device_token: str, push_type: str, priority: int, subject: str
+    ) -> apns.ApnsResult:
+        return self.apns_client.send(
+            device_token=device_token,
+            payload=apns.build_payload(push_type=push_type, encrypted_subject_b64=subject),
+            push_type=push_type,
+            priority=priority,
+            environment=device.push_environment,
+        )
 
     def _send_via_fcm(self, device_token: str, subject: str, nc_priority: str) -> Optional[bool]:
         if self.fcm_client is None:
@@ -518,7 +542,7 @@ def _first(d: dict, key: str) -> Optional[str]:
 def _parse_notification_entries(form: dict) -> list[str]:
     indexed: list[tuple[int, str]] = []
     for key, values in form.items():
-        m = _NOTIFICATION_KEY_RE.match(key)
+        m = _NOTIFICATION_KEY_RE.fullmatch(key)
         if m and values:
             indexed.append((int(m.group(1)), values[0]))
     indexed.sort(key=lambda pair: pair[0])
@@ -527,7 +551,7 @@ def _parse_notification_entries(form: dict) -> list[str]:
 
 def make_handler(app: App):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "nks-talk-notify/1.0"
+        server_version = f"nks-talk-notify/{__version__}"
         # Required for stdlib's default handle_expect_100 to fire at all (it
         # gates on protocol_version >= "HTTP/1.1"). At the HTTP/1.0 default,
         # a client/proxy sending "Expect: 100-continue" never gets a "100
@@ -551,7 +575,17 @@ def make_handler(app: App):
         timeout = 10
 
         def log_message(self, fmt: str, *args) -> None:  # quiet default stderr access log
-            log.info("%s - %s", self.address_string(), fmt % args)
+            # Escaped, because the path and method are the client's bytes and
+            # could otherwise carry terminal sequences into the log.
+            message = (fmt % args).encode("unicode_escape").decode("ascii")
+            log.info("%s - %s", self.address_string(), message)
+
+        def send_error(self, code, message=None, explain=None) -> None:
+            # stdlib calls this for requests it cannot parse. Its message
+            # quotes the raw request line, query string included, so neither
+            # the log nor the response repeats it.
+            status = HTTPStatus(code)
+            self._send_json(status, {"message": status.name}, write_body=self.command != "HEAD")
 
         def log_request(self, code="-", size="-") -> None:
             # Overridden (not just log_message) because stdlib's default
@@ -561,8 +595,25 @@ def make_handler(app: App):
             # credentials sitting in plaintext in every log this line
             # reaches (container stdout, the reverse proxy's access log,
             # their rotated copies). Log path only, never the query string.
-            path = urlsplit(self.path).path
+            path = self._target()[0]
             self.log_message('"%s %s %s" %s %s', self.command, path, self.request_version, str(code), str(size))
+
+        def _target(self) -> tuple[str, str]:
+            """Path and query of the request, empty when it has no valid one."""
+            try:
+                split = urlsplit(getattr(self, "path", ""))
+            except ValueError:
+                return "", ""
+            return split.path, split.query
+
+        def _answer(self, handle) -> None:
+            try:
+                handle()
+            except OSError:
+                raise  # the connection itself failed, there is nobody to answer
+            except Exception:
+                log.exception("request handling failed")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"message": "INTERNAL_ERROR"})
 
         def _send_json(self, status: int, body: dict, write_body: bool = True) -> None:
             payload = json.dumps(body).encode("utf-8") if body else b""
@@ -603,6 +654,11 @@ def make_handler(app: App):
             """Checks Content-Length and, if it's oversized, rejects with 413
             (draining what the proxy is trying to send, see _drain). Returns
             (False, 0) with the error response already sent, or (True, length)."""
+            if self.headers.get("Transfer-Encoding"):
+                # Not decoded here; ignoring it would read the body as empty
+                # and answer a batch of notifications with "0 failed".
+                self._send_json(HTTPStatus.LENGTH_REQUIRED, {"message": "LENGTH_REQUIRED"})
+                return False, 0
             length = self._content_length()
             if length is None:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"message": "INVALID_CONTENT_LENGTH"})
@@ -613,9 +669,16 @@ def make_handler(app: App):
                 return False, 0
             return True, length
 
-        def _read_form(self, length: int) -> dict:
+        def _read_form(self, length: int) -> Optional[dict]:
+            """The parsed body, or None with the 400 already sent."""
             body = self.rfile.read(length) if length else b""
-            return parse_qs(body.decode("utf-8"), keep_blank_values=True)
+            try:
+                if len(body) != length:
+                    raise ValueError("body is shorter than Content-Length")
+                return parse_qs(body.decode("utf-8"), keep_blank_values=True)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"message": "INVALID_BODY"})
+                return None
 
         def _drain(self, length: int, cap: int = _DRAIN_CAP_BYTES) -> None:
             # Only ever read up to `cap` regardless of the declared
@@ -655,20 +718,22 @@ def make_handler(app: App):
             return self.client_address[0]
 
         def _route_get(self) -> tuple[int, dict]:
-            path = urlsplit(self.path).path
+            path = self._target()[0]
             if path == "/health":
                 return HTTPStatus.OK, {"status": "ok", "devices": app.store.count()}
             return HTTPStatus.NOT_FOUND, {"message": "NOT_FOUND"}
 
         def do_GET(self) -> None:  # noqa: N802 (stdlib naming convention)
-            self._send_json(*self._route_get())
+            self._answer(lambda: self._send_json(*self._route_get()))
 
         def do_HEAD(self) -> None:  # noqa: N802 -- health checks/monitoring probe with HEAD too
-            status, body = self._route_get()
-            self._send_json(status, body, write_body=False)
+            self._answer(lambda: self._send_json(*self._route_get(), write_body=False))
 
         def do_POST(self) -> None:  # noqa: N802
-            path = urlsplit(self.path).path
+            self._answer(self._handle_post)
+
+        def _handle_post(self) -> None:
+            path = self._target()[0]
 
             ok, length = self._validate_length()  # S3, and rejects a bad/negative Content-Length outright
             if not ok:
@@ -678,7 +743,10 @@ def make_handler(app: App):
                 if not app.devices_rate_limiter.allow(self._client_ip()):  # S3
                     self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"message": "RATE_LIMITED"})
                     return
-                status, body = app.register_device(self._read_form(length))
+                form = self._read_form(length)
+                if form is None:
+                    return
+                status, body = app.register_device(form)
             elif path == "/notifications":
                 # S1, fail closed: an unset key must REJECT every request,
                 # not accept them. The old "only check if key is set" logic
@@ -687,26 +755,33 @@ def make_handler(app: App):
                 # /devices doesn't get this: it's never the caller that would
                 # send this header (Nextcloud is), so it stays gated purely
                 # by the deviceIdentifier signature + key pin as designed.
-                presented = self.headers.get("X-Nextcloud-Subscription-Key", "")
+                # As bytes: compare_digest raises on a non-ASCII str.
+                presented = self.headers.get("X-Nextcloud-Subscription-Key", "").encode("utf-8", "replace")
                 keys = app.config.subscription_keys
-                if not keys or not any(hmac.compare_digest(presented, key) for key in keys):
+                if not any(hmac.compare_digest(presented, key.encode("utf-8")) for key in keys):
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"message": "UNAUTHORIZED"})
                     return
                 if not app.notifications_rate_limiter.allow(self._client_ip()):  # S3
                     self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"message": "RATE_LIMITED"})
                     return
-                status, body = app.send_notifications(self._read_form(length))
+                form = self._read_form(length)
+                if form is None:
+                    return
+                status, body = app.send_notifications(form)
             else:
                 status, body = HTTPStatus.NOT_FOUND, {"message": "NOT_FOUND"}
             self._send_json(status, body)
 
         def do_DELETE(self) -> None:  # noqa: N802
-            split = urlsplit(self.path)
-            if split.path != "/devices":
+            self._answer(self._handle_delete)
+
+        def _handle_delete(self) -> None:
+            path, query = self._target()
+            if path != "/devices":
                 self._send_json(HTTPStatus.NOT_FOUND, {"message": "NOT_FOUND"})
                 return
 
-            if split.query:
+            if query:
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
                     {"message": "DEVICE_IDENTITY_MUST_BE_IN_BODY"},
@@ -721,10 +796,18 @@ def make_handler(app: App):
                 return
 
             params = self._read_form(length)
+            if params is None:
+                return
             status, body = app.unregister_device(params)
             self._send_json(status, body)
 
     return Handler
+
+
+class Server(ThreadingHTTPServer):
+    # server_close() waits only for non-daemon threads. A restart would
+    # otherwise drop the batch being delivered, and Nextcloud doesn't resend.
+    daemon_threads = False
 
 
 def run_server(
@@ -732,7 +815,7 @@ def run_server(
     store: DeviceStore,
     apns_client: Optional[apns.ApnsClient] = None,
     fcm_client: Optional[fcm.FcmClient] = None,
-) -> ThreadingHTTPServer:
+) -> Server:
     app = App(config, store, apns_client, fcm_client)
-    server = ThreadingHTTPServer((config.listen_host, config.listen_port), make_handler(app))
+    server = Server((config.listen_host, config.listen_port), make_handler(app))
     return server
