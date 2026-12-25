@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from http import HTTPStatus
@@ -615,3 +616,86 @@ def test_main_reports_an_unreadable_provider_key(monkeypatch, tmp_path, caplog):
     monkeypatch.setenv("DB_PATH", str(tmp_path / "devices.db"))
     assert main() == 1
     assert "configuration error" in caplog.text
+
+
+# --- limits and connection handling -------------------------------------------
+
+
+def test_every_response_announces_that_the_connection_closes(live_server):
+    """Without it a keep-alive proxy reuses the closing connection and answers 502."""
+    base_url, _fake = live_server
+    for request in (b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n", _raw_post("/devices", b"a=b")):
+        headers = _raw_request(base_url, request).split(b"\r\n\r\n")[0].lower()
+        assert b"\r\nconnection: close" in headers
+
+
+def test_oversized_bodies_count_against_the_rate_limit(live_server):
+    base_url, _fake = live_server
+    body = b"a" * (1024 * 1024 + 1)
+    statuses = [_raw_request(base_url, _raw_post("/devices", body)).split(b" ")[1] for _ in range(20)]
+    assert set(statuses) == {b"413"}
+    # The limited request must be answered without its body being read.
+    head = b"POST /devices HTTP/1.1\r\nHost: x\r\nContent-Length: 8388608\r\n\r\n"
+    assert _raw_request(base_url, head).startswith(b"HTTP/1.1 429 ")
+
+
+@pytest.mark.parametrize("first_bytes", [b"", b"POST /devices HTTP/1.1\r\nContent-Length: 1000\r\n\r\n"])
+def test_trickled_request_is_cut_off(tmp_path, monkeypatch, first_bytes):
+    """Every byte restarts a plain socket timeout, so it alone never ends this."""
+    monkeypatch.setattr("app.server._REQUEST_READ_SECONDS", 0.5)
+    base_url, _fake, server, store = _start_live_server(tmp_path)
+    host, port = base_url.removeprefix("http://").split(":")
+    try:
+        started = time.monotonic()
+        with socket.create_connection((host, int(port)), timeout=5) as sock:
+            sock.sendall(first_bytes)
+            with pytest.raises(OSError):
+                while time.monotonic() - started < 4:
+                    sock.sendall(b"a")
+                    time.sleep(0.05)
+    finally:
+        server.shutdown()
+        server.server_close()
+        store.close()
+
+
+def _statuses_with_forwarded_for(base_url, forwarded_for_lines):
+    return [
+        _raw_request(
+            base_url, _raw_post("/devices", b"a=b", *(b"X-Forwarded-For: " + line.encode() for line in lines))
+        ).split(b" ")[1]
+        for lines in forwarded_for_lines
+    ]
+
+
+@pytest.mark.parametrize(
+    "lines_for,limited",
+    [
+        (lambda i: [f"10.0.0.{i}", "203.0.113.9"], True),
+        (lambda i: ["203.0.113.9", f"10.0.0.{i}"], False),
+        (lambda i: [f"203.0.113.9, 10.0.0.{i}"], False),
+    ],
+    ids=["varying-first-line", "varying-last-line", "varying-last-entry"],
+)
+def test_rate_limit_is_keyed_by_the_last_forwarded_address(tmp_path, lines_for, limited):
+    """HAProxy adds its own header line after the one the client sent."""
+    base_url, _fake, server, store = _start_live_server(tmp_path, trusted_proxy_ip="127.0.0.1")
+    try:
+        statuses = _statuses_with_forwarded_for(base_url, [lines_for(i) for i in range(25)])
+    finally:
+        server.shutdown()
+        server.server_close()
+        store.close()
+    assert (b"429" in statuses) is limited
+
+
+def test_notifications_accept_a_busy_server(tmp_path):
+    base_url, _fake, server, store = _start_live_server(tmp_path, nextcloud_subscription_key="key")
+    try:
+        request = _raw_post("/notifications", b"", b"X-Nextcloud-Subscription-Key: key")
+        statuses = {_raw_request(base_url, request).split(b" ")[1] for _ in range(200)}
+    finally:
+        server.shutdown()
+        server.server_close()
+        store.close()
+    assert statuses == {b"200"}

@@ -1115,3 +1115,24 @@ def test_config_rejects_non_numeric_port(monkeypatch):
     monkeypatch.setenv("LISTEN_PORT", "http")
     with pytest.raises(ConfigError):
         Config.from_env()
+
+
+def test_notifications_over_the_batch_cap_are_logged(app, caplog):
+    entry = {"deviceIdentifier": "gone", "pushTokenHash": "x", "subject": "x", "signature": "x"}
+    app.send_notifications(_notif_form([entry] * 103))
+    assert "3 entries over the limit" in caplog.text
+
+
+def test_failed_oauth_exchange_logs_its_status(app, fake_device, caplog):
+    app.register_device(_as_qs_dict(_register_fcm_form(fake_device)))
+
+    class OAuthRefused:
+        def send(self, **_kwargs):
+            request = httpx.Request("POST", "https://oauth2.googleapis.com/token")
+            httpx.Response(401, request=request).raise_for_status()
+
+    app.fcm_client = OAuthRefused()
+    entry = {**_call_entry(app, fake_device), "pushTokenHash": app.push_token_hash(FAKE_FCM_TOKEN)}
+    _status, body = app.send_notifications(_notif_form([entry]))
+    assert body == {"unknown": [], "failed": 1}
+    assert "error=HTTPStatusError status=401" in caplog.text

@@ -11,9 +11,11 @@ import base64
 import hashlib
 import heapq
 import hmac
+import io
 import json
 import logging
 import re
+import socket
 import threading
 import time
 from dataclasses import dataclass
@@ -69,6 +71,8 @@ MAX_NOTIFICATIONS_PER_REQUEST = 100  # S4: cap batch size
 # deliver our 413 cleanly, not to define what we accept.
 _DRAIN_CAP_BYTES = 8 * 1024 * 1024
 _MAX_REPLAY_ENTRIES = 16_384
+# Budget for reading one whole request, headers and body together.
+_REQUEST_READ_SECONDS = 30.0
 
 
 _BUCKET_IDLE_SECONDS = 3600.0  # S5: forget a fully-refilled bucket after this long unused
@@ -227,10 +231,11 @@ class App:
         self.fcm_client = fcm_client
         self.replay_guard = ReplayGuard()
         # S3: /devices is client-facing and cheap to abuse -> tight cap.
-        # /notifications is the (trusted, but unauthenticated-if-S1-unset)
-        # Nextcloud server itself and legitimately bursts -> looser cap.
+        # /notifications is a Nextcloud server that presented its key and
+        # legitimately bursts -> looser cap. Refusing it loses the pushes and
+        # makes Nextcloud show its admin a "rate limit reached" notice.
         self.devices_rate_limiter = RateLimiter(capacity=20, refill_per_sec=20 / 60)
-        self.notifications_rate_limiter = RateLimiter(capacity=120, refill_per_sec=120 / 60)
+        self.notifications_rate_limiter = RateLimiter(capacity=600, refill_per_sec=600 / 60)
         # Circuit breaker on destructive dead-token cleanup, not another
         # per-IP limiter -- this one's keyed by a single fixed string, a
         # shared budget across the whole fleet. Apple's BadDeviceToken (and
@@ -349,7 +354,9 @@ class App:
         # S4: cap batch size -- process the first N, count the rest as failed
         # so an oversized batch is visible instead of silently truncated.
         if len(entries) > MAX_NOTIFICATIONS_PER_REQUEST:
-            failed += len(entries) - MAX_NOTIFICATIONS_PER_REQUEST
+            over_limit = len(entries) - MAX_NOTIFICATIONS_PER_REQUEST
+            log.warning("batch has %d entries over the limit of %d", over_limit, MAX_NOTIFICATIONS_PER_REQUEST)
+            failed += over_limit
             entries = entries[:MAX_NOTIFICATIONS_PER_REQUEST]
 
         for raw in entries:
@@ -450,6 +457,12 @@ class App:
                 return self._send_via_apns(device, subject, nc_type, nc_priority)
             if kind == "fcm":
                 return self._send_via_fcm(device.push_token, subject, nc_priority)
+        except httpx.HTTPStatusError as exc:  # only the OAuth exchange raises for a status
+            log.warning(
+                "push provider request failed: provider=%s error=HTTPStatusError status=%s",
+                kind,
+                exc.response.status_code,
+            )
         except (httpx.HTTPError, ProviderResponseError) as exc:
             log.warning("push provider request failed: provider=%s error=%s", kind, type(exc).__name__)
         return None
@@ -549,6 +562,32 @@ def _parse_notification_entries(form: dict) -> list[str]:
     return [value for _, value in indexed]
 
 
+class _RequestReader(io.RawIOBase):
+    """Socket reads that all have to finish before one common deadline.
+
+    A socket timeout restarts with every byte, so on its own it lets a client
+    hold a thread for as long as it keeps trickling data.
+    """
+
+    def __init__(self, connection: socket.socket, idle_timeout: float, total_timeout: float):
+        self._connection = connection
+        self._idle_timeout = idle_timeout
+        self._deadline = time.monotonic() + total_timeout
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request took too long to arrive")
+        self._connection.settimeout(min(self._idle_timeout, remaining))
+        try:
+            return self._connection.recv_into(buffer)
+        finally:
+            self._connection.settimeout(self._idle_timeout)
+
+
 def make_handler(app: App):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"nks-talk-notify/{__version__}"
@@ -573,6 +612,11 @@ def make_handler(app: App):
         # hold from a single slow/malicious client. 10s is generous for a
         # real mobile network, short enough that abuse self-heals fast.
         timeout = 10
+
+        def setup(self) -> None:
+            super().setup()
+            self.rfile.close()
+            self.rfile = io.BufferedReader(_RequestReader(self.connection, self.timeout, _REQUEST_READ_SECONDS))
 
         def log_message(self, fmt: str, *args) -> None:  # quiet default stderr access log
             # Escaped, because the path and method are the client's bytes and
@@ -620,14 +664,17 @@ def make_handler(app: App):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            if payload and write_body:
-                self.wfile.write(payload)
             # protocol_version is HTTP/1.1 only so stdlib will run
             # handle_expect_100 (see there) -- this service has no need for
             # keep-alive, and not closing left half-finished connections
-            # hanging after every response.
-            self.close_connection = True
+            # hanging after every response. It has to be announced: a reverse
+            # proxy that keeps upstream connections open would otherwise send
+            # the next request into the closing one and answer 502. This also
+            # sets close_connection.
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if payload and write_body:
+                self.wfile.write(payload)
 
         def _content_length(self) -> Optional[int]:
             """Validated Content-Length, or None if missing/malformed/negative.
@@ -651,8 +698,7 @@ def make_handler(app: App):
             return length if length >= 0 else None
 
         def _validate_length(self) -> tuple[bool, int]:
-            """Checks Content-Length and, if it's oversized, rejects with 413
-            (draining what the proxy is trying to send, see _drain). Returns
+            """Checks the declared length without reading the body. Returns
             (False, 0) with the error response already sent, or (True, length)."""
             if self.headers.get("Transfer-Encoding"):
                 # Not decoded here; ignoring it would read the body as empty
@@ -663,14 +709,26 @@ def make_handler(app: App):
             if length is None:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"message": "INVALID_CONTENT_LENGTH"})
                 return False, 0
+            return True, length
+
+        def _refuse(self, status: HTTPStatus, message: str, length: int) -> None:
+            """Answer without using the body. An acceptable one is read first,
+            because closing with unread data resets the connection and can
+            destroy the response on its way."""
+            if length <= MAX_BODY_BYTES:
+                self._drain(length)
+            self._send_json(status, {"message": message})
+
+        def _read_form(self, length: int) -> Optional[dict]:
+            """The parsed body, or None with the error response already sent.
+
+            Callers ask the rate limiter first, it is what bounds how often
+            one source can make us read an oversized body.
+            """
             if length > MAX_BODY_BYTES:  # S3
                 self._drain(length)
                 self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"message": "BODY_TOO_LARGE"})
-                return False, 0
-            return True, length
-
-        def _read_form(self, length: int) -> Optional[dict]:
-            """The parsed body, or None with the 400 already sent."""
+                return None
             body = self.rfile.read(length) if length else b""
             try:
                 if len(body) != length:
@@ -695,9 +753,13 @@ def make_handler(app: App):
             # buffer fills, our TCP receive window closes), it treats that
             # as a failed upstream and returns its own 502 instead of
             # relaying our 413 -- reproduced live with a too-small cap.
-            # `cap` still bounds the damage a hostile Content-Length can do;
-            # the rate limiter above bounds how often one source can repeat it.
-            self.rfile.read(min(length, cap))
+            # `cap` still bounds the damage a hostile Content-Length can do.
+            remaining = min(length, cap)
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 64 * 1024))
+                if not chunk:
+                    return
+                remaining -= len(chunk)
 
         def _client_ip(self) -> str:
             # Only trust X-Forwarded-For when it's the known reverse proxy
@@ -709,12 +771,13 @@ def make_handler(app: App):
             # peer to whatever X-Forwarded-For the client already sent
             # rather than replacing it, so the first entry can be
             # attacker-supplied even when the request did come through our
-            # own proxy.
+            # own proxy. HAProxy appends a header line of its own instead, so
+            # it is the last entry of the last line.
             trusted_proxy = app.config.trusted_proxy_ip
             if trusted_proxy and self.client_address[0] == trusted_proxy:
-                forwarded = self.headers.get("X-Forwarded-For")
+                forwarded = self.headers.get_all("X-Forwarded-For")
                 if forwarded:
-                    return forwarded.split(",")[-1].strip()
+                    return forwarded[-1].split(",")[-1].strip()
             return self.client_address[0]
 
         def _route_get(self) -> tuple[int, dict]:
@@ -735,13 +798,13 @@ def make_handler(app: App):
         def _handle_post(self) -> None:
             path = self._target()[0]
 
-            ok, length = self._validate_length()  # S3, and rejects a bad/negative Content-Length outright
+            ok, length = self._validate_length()
             if not ok:
                 return
 
             if path == "/devices":
                 if not app.devices_rate_limiter.allow(self._client_ip()):  # S3
-                    self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"message": "RATE_LIMITED"})
+                    self._refuse(HTTPStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", length)
                     return
                 form = self._read_form(length)
                 if form is None:
@@ -759,17 +822,18 @@ def make_handler(app: App):
                 presented = self.headers.get("X-Nextcloud-Subscription-Key", "").encode("utf-8", "replace")
                 keys = app.config.subscription_keys
                 if not any(hmac.compare_digest(presented, key.encode("utf-8")) for key in keys):
-                    self._send_json(HTTPStatus.UNAUTHORIZED, {"message": "UNAUTHORIZED"})
+                    self._refuse(HTTPStatus.UNAUTHORIZED, "UNAUTHORIZED", length)
                     return
                 if not app.notifications_rate_limiter.allow(self._client_ip()):  # S3
-                    self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"message": "RATE_LIMITED"})
+                    self._refuse(HTTPStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", length)
                     return
                 form = self._read_form(length)
                 if form is None:
                     return
                 status, body = app.send_notifications(form)
             else:
-                status, body = HTTPStatus.NOT_FOUND, {"message": "NOT_FOUND"}
+                self._refuse(HTTPStatus.NOT_FOUND, "NOT_FOUND", length)
+                return
             self._send_json(status, body)
 
         def do_DELETE(self) -> None:  # noqa: N802
@@ -792,7 +856,7 @@ def make_handler(app: App):
             if not ok:
                 return
             if not app.devices_rate_limiter.allow(self._client_ip()):  # same bucket as POST /devices, same resource
-                self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"message": "RATE_LIMITED"})
+                self._refuse(HTTPStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", length)
                 return
 
             params = self._read_form(length)
