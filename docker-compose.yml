@@ -5,7 +5,13 @@ services:
     container_name: nks-talk-notify
     restart: unless-stopped
     env_file: .env
+    # Lets a batch in delivery finish; Nextcloud does not resend it.
+    stop_grace_period: 30s
     environment:
+      # LISTEN_PORT from .env is the published host port, see `ports` below.
+      LISTEN_HOST: 0.0.0.0
+      LISTEN_PORT: "8080"
+      DB_PATH: /data/devices.db
       APNS_KEY_PATH: /secrets/apns-key.p8
       FCM_SERVICE_ACCOUNT_PATH: /secrets/fcm-service-account.json
     volumes:
