@@ -17,4 +17,5 @@ data/
 *.key
 secrets/
 *service-account*.json
+*-firebase-adminsdk-*.json
 .ruff_cache/
