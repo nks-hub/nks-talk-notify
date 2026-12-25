@@ -14,6 +14,13 @@ class ConfigError(RuntimeError):
     pass
 
 
+def _port(value: str) -> int:
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise ConfigError(f"LISTEN_PORT is not a number: {value!r}") from exc
+
+
 @dataclass(frozen=True)
 class Config:
     apns_key_path: str
@@ -62,7 +69,7 @@ class Config:
             fcm_service_account_path=os.environ.get("FCM_SERVICE_ACCOUNT_PATH", "").strip(),
             db_path=os.environ.get("DB_PATH", "/data/devices.db").strip(),
             listen_host=os.environ.get("LISTEN_HOST", "0.0.0.0").strip(),
-            listen_port=int(os.environ.get("LISTEN_PORT", "8080").strip()),
+            listen_port=_port(os.environ.get("LISTEN_PORT", "8080").strip()),
             # S1: matches Nextcloud's own Push::sendNotificationsToProxies
             # X-Nextcloud-Subscription-Key header, sent only when this proxy's
             # URL is registered as the server's `subscription_aware_server`.

@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import signal
 import sys
+import threading
 
 from . import apns, fcm
 from .config import Config, ConfigError
@@ -34,24 +35,28 @@ def main() -> int:
     if not config.fcm_enabled:
         log.warning("FCM is not configured -- registering/sending to FCM tokens will fail")
 
-    store = DeviceStore(config.db_path)
-    apns_client = (
-        apns.ApnsClient(
-            key_path=config.apns_key_path,
-            key_id=config.apns_key_id,
-            team_id=config.apns_team_id,
-            topic=config.apns_topic,
-            use_sandbox=config.apns_use_sandbox,
+    try:
+        apns_client = (
+            apns.ApnsClient(
+                key_path=config.apns_key_path,
+                key_id=config.apns_key_id,
+                team_id=config.apns_team_id,
+                topic=config.apns_topic,
+                use_sandbox=config.apns_use_sandbox,
+            )
+            if config.apns_enabled
+            else None
         )
-        if config.apns_enabled
-        else None
-    )
-    fcm_client = (
-        fcm.FcmClient(project_id=config.fcm_project_id, service_account_path=config.fcm_service_account_path)
-        if config.fcm_enabled
-        else None
-    )
+        fcm_client = (
+            fcm.FcmClient(project_id=config.fcm_project_id, service_account_path=config.fcm_service_account_path)
+            if config.fcm_enabled
+            else None
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        log.error("configuration error: cannot load a provider key: %s: %s", type(exc).__name__, exc)
+        return 1
 
+    store = DeviceStore(config.db_path)
     server = run_server(config, store, apns_client, fcm_client)
     log.info(
         "listening on %s:%s (apns=%s fcm=%s)",
@@ -63,7 +68,9 @@ def main() -> int:
 
     def _shutdown(signum, frame):  # noqa: ANN001
         log.info("shutting down")
-        server.shutdown()
+        # shutdown() waits for serve_forever(), which this handler interrupts
+        # on the same thread, so calling it directly would deadlock.
+        threading.Thread(target=server.shutdown).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
